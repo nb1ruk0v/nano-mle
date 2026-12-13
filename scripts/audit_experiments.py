@@ -1,14 +1,12 @@
 """Views of declared experiments that preserve journal lines and duplicate IDs."""
 
 import json
-from collections import defaultdict
 from dataclasses import dataclass
 
 from audit_trace import positive_int, read_events
 
 JOURNALS = ("experiments.jsonl", "workspace/experiments.jsonl")
 LIST_FIELDS = ("experiment_id", "iteration", "role", "status", "ml_model", "feature_set", "model_fits")
-DIFF_FIELDS = ("ml_model", "feature_set", "status", "hypothesis", "validation", "parent_experiment_id", "oof_auc")
 
 
 def canonical_json(value):
@@ -108,76 +106,3 @@ def list_experiments(journal, iteration, limit, offset):
         if iteration is None or row["iteration"] == iteration
     ]
     return {"experiments": page(records, limit, offset), "iteration_selections": page(selections, limit, offset)}
-
-
-def show_experiment(journal, experiment_id, limit, offset):
-    records = [{"claimed": row, "evidence": journal.evidence(line)} for line, row in journal.matching(experiment_id)]
-    return {
-        "experiment_id": experiment_id,
-        "status": "pass" if len(records) == 1 else "unknown",
-        "records": page(records, limit, offset),
-    }
-
-
-def differences(left, right, fields):
-    return {
-        name: {
-            "left": left.get(name),
-            "right": right.get(name),
-            "left_present": name in left,
-            "right_present": name in right,
-        }
-        for name in fields
-        if (name in left) != (name in right) or canonical_json(left.get(name)) != canonical_json(right.get(name))
-    }
-
-
-def diff_experiments(journal, left_id, right_id):
-    left = journal.matching(left_id)
-    right = journal.matching(right_id)
-    if len(left) != 1 or len(right) != 1:
-        return {
-            "status": "unknown",
-            "reason": "Both IDs must resolve to one journal record",
-            "left_id": left_id,
-            "left_records": len(left),
-            "right_id": right_id,
-            "right_records": len(right),
-        }
-    (left_line, first), (right_line, second) = left[0], right[0]
-    first_params, second_params = first.get("params"), second.get("params")
-    config_diff = None
-    if isinstance(first_params, dict) and isinstance(second_params, dict):
-        config_diff = differences(first_params, second_params, sorted(first_params.keys() | second_params.keys()))
-    first_auc, second_auc = claimed_auc(first), claimed_auc(second)
-    return {
-        "status": "pass",
-        "origin": "claimed",
-        "left_id": left_id,
-        "right_id": right_id,
-        "fields": differences(first, second, DIFF_FIELDS),
-        "params": config_diff,
-        "claimed_auc_delta_right_minus_left": (
-            second_auc - first_auc if first_auc is not None and second_auc is not None else None
-        ),
-        "metric_comparability": "unknown",
-        "evidence": [journal.evidence(left_line), journal.evidence(right_line)],
-    }
-
-
-def duplicates(journal, limit, offset):
-    by_id, by_configuration = defaultdict(list), defaultdict(list)
-    for line, row in journal.experiments:
-        ref = {"experiment_id": row["experiment_id"], "evidence": journal.evidence(line)}
-        by_id[row["experiment_id"]].append(ref)
-        if row.get("status") != "not_run" and (configuration := configuration_json(row)) is not None:
-            by_configuration[configuration].append(ref)
-    return {
-        "duplicate_ids": page([group for group in by_id.values() if len(group) > 1], limit, offset),
-        "matching_declared_configurations": page(
-            [group for group in by_configuration.values() if len(group) > 1],
-            limit,
-            offset,
-        ),
-        "execution_equivalence": "unknown",
-    }

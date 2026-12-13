@@ -14,6 +14,7 @@ def make_chat(
     *,
     provider: dict | None = None,
     max_empty_response_retry_delay_seconds: int | None = None,
+    max_attempts: int = 10,
 ) -> Callable[[list[ChatCompletionMessageParam]], str]:
     if max_empty_response_retry_delay_seconds is not None and (
         type(max_empty_response_retry_delay_seconds) is not int or max_empty_response_retry_delay_seconds < 1
@@ -28,7 +29,6 @@ def make_chat(
         request = dict(model=model_name, messages=messages, temperature=0.2, max_tokens=max_tokens, reasoning_effort=reasoning_effort)
         recorded_request = {**request, **routing}
         api_request = {**request, "extra_body": routing} if routing else request
-        max_attempts = 10
         for attempt in range(1, max_attempts + 1):
             if trace:
                 trace("model_request", step=step, attempt=attempt, attempt_limit=max_attempts, request=recorded_request)
@@ -45,7 +45,9 @@ def make_chat(
                 return content
 
             if attempt == max_attempts:
-                error = f"Модель вернула пустой ответ во всех {max_attempts} попытках на шаге {step}"
+                error = f"Модель вернула пустой ответ на шаге {step}"
+                if max_attempts > 1:
+                    error += f" во всех {max_attempts} попытках"
                 if trace:
                     trace(
                         "model_error", step=step, attempt=attempt, error_type="RuntimeError", error=error,

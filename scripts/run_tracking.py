@@ -1,20 +1,17 @@
-"""Build a local run summary and record it in the local Trackio project."""
+"""Build a deterministic run summary and publish it to local Trackio."""
 
 import argparse
 import fcntl
 import hashlib
 import json
-import math
 import os
-import shlex
-import sys
-from collections import Counter
-from datetime import datetime
+from collections import defaultdict
 from pathlib import Path
 
-from audit_experiments import configuration_json
-from audit_report import AUDIT_STATUSES, METRIC_NAMES, SCHEMA_VERSION
-from audit_trace import read_events
+from audit_experiments import claimed_auc, configuration_json, read_journal
+from audit_score import score_oof
+from audit_trace import ResourceProfile, as_dict, read_events
+from ml_metrics import sha256
 
 PROJECT = "nano-swe"
 TRACKIO_DIR = Path(__file__).resolve().parents[1] / "runs" / ".trackio"
@@ -33,6 +30,10 @@ EXPERIMENT_PROMPT = """
 указывайте 0. При отсутствии измерения оставляйте null. У одинаковой конфигурации
 используйте те же ml_model, feature_set и params, включая параметры валидации.
 
+Если сохранили OOF как CSV с ID и предсказанием в колонке таргета, укажите в записи
+`oof_path` с путём относительно /workspace. Для baseline и итогового решения хост
+сможет пересчитать AUC по этим ID.
+
 В конце каждой итерации укажите выбранный по OOF эксперимент.
 В поле iteration ставьте номер текущей итерации из контекста запуска.
 Пример для первой итерации:
@@ -43,8 +44,17 @@ EXPERIMENT_PROMPT = """
 """
 
 EXPERIMENT_COLUMNS = (
-    "experiment_id", "iteration", "role", "status", "ml_model", "feature_set",
-    "params", "hypothesis", "oof_auc", "model_fits", "config_key",
+    "experiment_id",
+    "iteration",
+    "role",
+    "status",
+    "ml_model",
+    "feature_set",
+    "params",
+    "hypothesis",
+    "oof_auc",
+    "model_fits",
+    "config_key",
 )
 
 
@@ -57,229 +67,230 @@ def json_object(path):
     return data
 
 
-def json_lines(path):
-    if path.is_file():
-        with path.open("rb") as stream:
-            for line_number, row in read_events(stream):
-                if row is None:
-                    print(f"{path.name}:{line_number}: invalid JSON object, skipping", file=sys.stderr)
-                else:
-                    yield row
-
-
-def finite_number(value):
-    return type(value) in (int, float) and math.isfinite(value)
-
-
-def total(values):
-    return math.fsum(values) if values and all(finite_number(value) for value in values) else None
-
-
-def count_sleep(command):
-    count = 0
-    for line in command.splitlines():
-        try:
-            lexer = shlex.shlex(line, posix=False, punctuation_chars=True)
-            lexer.whitespace_split = True
-            start = True
-            for token in lexer:
-                if token in {";", "&&", "||", "|", "&", "(", "then", "do", "else", "!"}:
-                    start = True
-                elif start:
-                    count += Path(token.strip("'\"")).name == "sleep"
-                    start = False
-        except ValueError:
-            continue
-    return count
+def knowledge_digest(directory):
+    if directory is None:
+        return None
+    try:
+        files = [
+            (path.relative_to(directory).as_posix(), sha256(path))
+            for path in sorted(directory.rglob("*"))
+            if path.name != ".DS_Store" and not path.is_symlink() and path.is_file()
+        ]
+        return hashlib.sha256(json.dumps(files, ensure_ascii=False).encode()).hexdigest()
+    except OSError:
+        return None
 
 
 def trace_summary(path):
-    calls = sleep_commands = 0
-    tokens, costs, models = [], [], set()
-    start = end = None
-    config = {}
-    for row in json_lines(path):
-        stamp = row.get("timestamp")
-        if isinstance(stamp, str):
-            start = start or stamp
-            end = stamp
-        match row.get("event"):
-            case "run_config":
-                config = row["config"]
-            case "model_request":
-                calls += 1
-                model = row.get("request", {}).get("model")
-                if isinstance(model, str):
-                    models.add(model)
-            case "model_response":
-                usage = row.get("response", {}).get("usage") or {}
-                tokens.append(usage.get("total_tokens"))
-                costs.append(usage.get("cost"))
-            case "command_result":
-                sleep_commands += count_sleep(row.get("command", ""))
+    profile = ResourceProfile()
+    config, models = {}, set()
+    invalid = 0
+    if path.is_file():
+        with path.open("rb") as stream:
+            for line, row in read_events(stream):
+                if row is None:
+                    invalid += 1
+                    continue
+                if row.get("event") == "run_config":
+                    config = as_dict(row.get("config")).copy()
+                if row.get("event") == "model_request":
+                    model = as_dict(row.get("request")).get("model")
+                    if isinstance(model, str):
+                        models.add(model)
+                profile.add(line, row)
     if len(models) == 1:
         config.setdefault("model", next(iter(models)))
-    duration = None
-    if start and end and start != end:
-        try:
-            duration = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds() / 60
-        except ValueError:
-            pass
-    token_sum = total(tokens) if len(tokens) == calls else None
-    return config, {
-        "llm_calls": calls if path.is_file() else None,
-        "total_tokens": int(token_sum) if token_sum is not None else None,
-        "cost_usd": total(costs) if len(costs) == calls else None,
-        "duration_minutes": duration,
-    }, sleep_commands if path.is_file() else None
+    resources = profile.result(path.name, invalid)
+    for key in ("first_event", "last_event"):
+        resources.pop(key)
+    if not path.is_file():
+        resources = dict.fromkeys(resources)
+    resources["invalid_trace_lines"] = invalid if path.is_file() else None
+    return config, resources
 
 
-def read_experiments(path):
-    experiments, selections = {}, {}
-    for row in json_lines(path):
-        iteration = row.get("iteration")
-        if type(iteration) is not int or iteration < 1:
-            continue
-        if row.get("type") == "iteration_result":
-            selected = row.get("selected_experiment_id")
-            if isinstance(selected, str):
-                selections[iteration] = selected
-        elif row.get("type") == "experiment":
-            exp_id = row.get("experiment_id")
-            status = row.get("status")
-            if not isinstance(exp_id, str) or not exp_id or status not in ("completed", "failed", "not_run"):
-                continue
-            entry = {key: row.get(key) for key in EXPERIMENT_COLUMNS if key != "config_key"}
-            auc = entry["oof_auc"]
-            entry["oof_auc"] = auc if status == "completed" and finite_number(auc) and 0 <= auc <= 1 else None
-            fits = entry["model_fits"]
-            entry["model_fits"] = fits if type(fits) is int and fits >= 0 else None
-            canonical = configuration_json(row)
-            entry["config_key"] = hashlib.sha256(canonical.encode()).hexdigest()[:16] if canonical else None
-            experiments[exp_id] = entry
-    return experiments, selections
+def oof_metric(directory, journal, experiment, task):
+    if experiment is None:
+        return None, {"origin": "unknown"}
+    line, entry = experiment
+    claimed = claimed_auc(entry)
+    source = {"origin": "claimed", **journal.evidence(line), "experiment_id": entry["experiment_id"]}
+    if isinstance(path := entry.get("oof_path"), str) and path:
+        score = score_oof(directory, Path("workspace") / path, task=task)
+        if score["status"] == "pass":
+            return score["value"], {
+                "origin": "computed",
+                "experiment": source,
+                "claimed_value": claimed,
+                "predictions": score["predictions"],
+                "targets": score["targets"],
+            }
+        source["recalculation"] = {key: score[key] for key in ("status", "reason")}
+    if claimed is None:
+        source["origin"] = "unknown"
+    return claimed, source
 
 
-def build_summary(directory, *, leakage_detected=None):
+def build_summary(directory):
     metadata = json_object(directory / "run.json")
     evaluation = json_object(directory / "evaluation.json")
-    config, resources, sleep_commands = trace_summary(directory / "trace.jsonl")
-    journal = directory / "experiments.jsonl"
-    if not journal.is_file():
-        journal = directory / "workspace" / "experiments.jsonl"
-    experiments, selections = read_experiments(journal)
-    attempts = [entry for entry in experiments.values() if entry["status"] != "not_run"]
-    baseline = next(
-        (entry["oof_auc"] for entry in attempts if entry["role"] == "baseline" and entry["oof_auc"] is not None),
-        None,
-    )
-    count = config.get("iterations")
-    if type(count) is int and count > 0:
-        iteration_numbers = range(1, count + 1)
-        resources["iterations"] = count
-    else:
-        iteration_numbers = sorted({1, 2} | selections.keys())
-
-    results = {
-        "baseline_auc": baseline,
-        "holdout_auc": evaluation.get("holdout_auc") if evaluation.get("status") == "scored" else None,
-    }
-    for iteration in iteration_numbers:
-        selected = experiments.get(selections.get(iteration))
-        results[f"iteration_{iteration}_auc"] = (
-            selected["oof_auc"] if selected and selected["iteration"] <= iteration else None
-        )
-    for iteration, entry in evaluation.get("iterations", {}).items():
-        results[f"iteration_{iteration}_holdout_auc"] = (
-            entry.get("holdout_auc") if entry.get("status") == "scored" else None
-        )
-    fits = [entry["model_fits"] for entry in attempts]
-    resources["model_fits"] = sum(fits) if experiments and None not in fits else None
-    if metadata.get("duration_minutes") is not None:
-        resources["duration_minutes"] = metadata["duration_minutes"]
-    keys = [entry["config_key"] for entry in attempts]
-    repeated = sum(count - 1 for count in Counter(keys).values()) if experiments and None not in keys else None
+    config, resources = trace_summary(directory / "trace.jsonl")
+    journal = read_journal(directory)
     source = Path(metadata.get("input_dir") or "")
     task = metadata.get("task")
     if not task and source.name == "input" and source.parent.name.startswith("holdout-"):
         task = source.parent.parent.name
     elif not task and source.name == "workspace" and source.parent.name.startswith("task-"):
         task = source.parent.name
-    launcher_exit_code = metadata.get("launcher_exit_code")
-    status = metadata.get("status")
-    if launcher_exit_code is not None:
-        status = "succeeded" if launcher_exit_code == 0 else "failed"
+
+    experiments, by_id, selections = [], defaultdict(list), defaultdict(list)
+    for line, row in journal.experiments:
+        item = {key: row.get(key) for key in EXPERIMENT_COLUMNS}
+        canonical = configuration_json(row)
+        item.update(
+            config_key=hashlib.sha256(canonical.encode()).hexdigest()[:16] if canonical else None,
+            evidence=journal.evidence(line),
+        )
+        experiments.append(item)
+        by_id[row["experiment_id"]].append((line, row))
+    for _, row in journal.selections:
+        selections[row["iteration"]].append(row["selected_experiment_id"])
+
+    def selected(iteration):
+        ids = selections.get(iteration, [])
+        entries = by_id.get(ids[0], []) if len(ids) == 1 else []
+        if len(entries) == 1:
+            line, row = entries[0]
+            if row.get("status") == "completed" and type(row.get("iteration")) is int and row["iteration"] <= iteration:
+                return line, row
+        return None
+
+    baselines = [
+        entry
+        for entry in journal.experiments
+        if entry[1].get("role") == "baseline"
+        and entry[1].get("status") == "completed"
+        and len(by_id[entry[1]["experiment_id"]]) == 1
+    ]
+    baseline = baselines[0] if len(baselines) == 1 else None
+    count = config.get("iterations")
+    iteration_numbers = range(1, count + 1) if type(count) is int and count > 0 else sorted(selections)
+    final = selected(max(iteration_numbers, default=0))
+    results, sources = {}, {}
+    for name, experiment in (("baseline_oof_auc", baseline), ("final_oof_auc", final)):
+        results[name], sources[name] = oof_metric(directory, journal, experiment, task)
+    for name, record, pointer in (
+        ("baseline_holdout_auc", as_dict(evaluation.get("baseline")), "/baseline/holdout_auc"),
+        ("final_holdout_auc", evaluation, "/holdout_auc"),
+    ):
+        results[name] = record.get("holdout_auc") if record.get("status") == "scored" else None
+        sources[name] = (
+            {"origin": "unknown"}
+            if results[name] is None
+            else {
+                "origin": "host_holdout",
+                "source": "evaluation.json",
+                "json_pointer": pointer,
+                "submission_sha256": record.get("submission_sha256"),
+            }
+        )
+    for split in ("oof", "holdout"):
+        names = [f"final_{split}_auc", f"baseline_{split}_auc"]
+        first, second = (results[name] for name in names)
+        delta = first - second if first is not None and second is not None else None
+        results[f"{split}_auc_delta"] = delta
+        sources[f"{split}_auc_delta"] = {"origin": "computed" if delta is not None else "unknown", "inputs": names}
+        if split == "oof" and delta is not None:
+            sources[f"{split}_auc_delta"]["protocol_comparability"] = "not_checked"
+    results.update(baseline_auc=results["baseline_oof_auc"], holdout_auc=results["final_holdout_auc"])
+    sources.update(baseline_auc=sources["baseline_oof_auc"], holdout_auc=sources["final_holdout_auc"])
+    for iteration in iteration_numbers:
+        entry = selected(iteration)
+        key = f"iteration_{iteration}_auc"
+        results[key] = claimed_auc(entry[1]) if entry else None
+        sources[key] = (
+            {"origin": "unknown"}
+            if results[key] is None
+            else {
+                "origin": "claimed",
+                **journal.evidence(entry[0]),
+            }
+        )
+    for iteration, entry in as_dict(evaluation.get("iterations")).items():
+        key = f"iteration_{iteration}_holdout_auc"
+        results[key] = entry.get("holdout_auc") if entry.get("status") == "scored" else None
+        sources[key] = (
+            {"origin": "unknown"}
+            if results[key] is None
+            else {
+                "origin": "host_holdout",
+                "source": "evaluation.json",
+                "json_pointer": f"/iterations/{iteration}/holdout_auc",
+            }
+        )
+
+    fits = [row["model_fits"] for row in experiments if row["status"] != "not_run"]
+    resources["model_fits"] = sum(fits) if fits and all(type(value) is int and value >= 0 for value in fits) else None
+    resources["iterations"] = count
+    seconds = resources["observed_wall_seconds"]
+    resources["duration_minutes"] = metadata.get("duration_minutes", seconds / 60 if seconds is not None else None)
+    exit_code = metadata.get("launcher_exit_code")
+    status = metadata.get("status") if exit_code is None else ("succeeded" if exit_code == 0 else "failed")
     knowledge_status = "unknown"
     if "knowledge_dir" in metadata:
         knowledge_status = "mounted" if metadata["knowledge_dir"] is not None else "absent"
     return {
         "run_id": metadata.get("run_id", directory.name),
-        "run_name": metadata.get("run_name"),
-        "agent_version": metadata.get("agent_version"),
-        "git_commit": metadata.get("git_commit"),
-        "git_tag": metadata.get("git_tag"),
-        "git_dirty": metadata.get("git_dirty"),
         "task": task,
-        "description": metadata.get("description"),
         "status": status,
+        **{
+            key: metadata.get(key)
+            for key in ("run_name", "agent_version", "git_commit", "git_tag", "git_dirty", "description")
+        },
         "holdout_version": evaluation.get("holdout_version"),
         "evaluation_status": evaluation.get("status"),
         "config": {
             **dict.fromkeys(("model", "architecture", "iterations", "planner_steps", "executor_steps")),
             **config,
-            "knowledge_version": metadata.get("knowledge_version"),
+            **{
+                key: metadata.get(key)
+                for key in (
+                    "knowledge_version",
+                    "knowledge_sha256",
+                    "knowledge_inventory_size",
+                    "prompt_sha256",
+                    "agents_config_sha256",
+                )
+            },
             "knowledge_base_status": knowledge_status,
-            "knowledge_inventory_size": metadata.get("knowledge_inventory_size"),
         },
         "results": results,
+        "metric_sources": sources,
         "resources": resources,
         "quality": {
-            "leakage_detected": leakage_detected,
-            "repeated_experiments": repeated,
-            "failed_experiments": sum(entry["status"] == "failed" for entry in attempts) if experiments else None,
-            "sleep_commands": sleep_commands,
+            "failed_experiments": sum(row["status"] == "failed" for row in experiments) if journal.source else None
         },
-        "experiments": list(experiments.values()),
+        "journal": {
+            "source": journal.source,
+            "invalid_lines": journal.invalid_lines,
+            "ignored_records": journal.ignored_records,
+        },
+        "experiments": experiments,
     }
 
 
-def write_summary(directory, *, leakage_detected=None):
-    summary = build_summary(directory, leakage_detected=leakage_detected)
-    payload = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+def publish_directory(directory, *, write=False):
     path = directory / "summary.json"
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(payload, encoding="utf-8")
-    temporary.replace(path)
-    return summary, hashlib.sha256(payload.encode()).hexdigest()
+    summary = ({} if write else json_object(path)) or build_summary(directory)
+    payload = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    if write:
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(payload, encoding="utf-8")
+        temporary.replace(path)
+    publish(summary, hashlib.sha256(payload.encode()).hexdigest())
 
 
-def published_audit(directory, run_id):
-    metadata = json_object(directory / "run.json")
-    status = metadata.get("audit_status")
-    if status not in AUDIT_STATUSES:
-        return {"audit_status": status} if status in ("failed", "skipped") else {}
-    try:
-        report = json_object(directory / "audit/evaluation.json")
-        metrics = report.get("metrics")
-        if (
-            report.get("schema_version") != SCHEMA_VERSION or report.get("run_id") != run_id
-            or report.get("evaluation_status") != status
-            or not (directory / "audit/evaluation.md").is_file()
-            or not isinstance(metrics, dict) or metrics.keys() != set(METRIC_NAMES)
-            or any(value is not None and (type(value) is not int or value < 0) for value in metrics.values())
-        ):
-            raise ValueError("Invalid or incomplete final report")
-    except (OSError, ValueError) as exc:
-        print(f"Не удалось прочитать результаты аудита для {run_id}: {exc}", file=sys.stderr)
-        return {"audit_status": "failed"}
-    return {
-        "audit_status": status,
-        "audit_schema_version": SCHEMA_VERSION,
-        "audit_metrics": metrics,
-    }
-
-
-def publish(summary, summary_hash, *, audit=None):
+def publish(summary, summary_hash):
     os.environ.setdefault("TRACKIO_DIR", str(TRACKIO_DIR))
     os.environ["TRACKIO_STORAGE_MODE"] = "sqlite"
     os.environ["TRACKIO_RECORD_PROVENANCE"] = "0"
@@ -293,71 +304,78 @@ def publish(summary, summary_hash, *, audit=None):
         except ValueError:  # Project does not exist on the first write.
             return None
 
-    audit = audit or {}
-    fingerprint_key = "summary_sha256"
-    fingerprint = summary_hash
-    if audit:
-        fingerprint_key = "publication_sha256"
-        payload = json.dumps([summary_hash, audit], sort_keys=True, allow_nan=False)
-        fingerprint = hashlib.sha256(payload.encode()).hexdigest()
     existing = recorded()
-    if existing and (existing.config or {}).get(fingerprint_key) == fingerprint:
+    if existing and (existing.config or {}).get("summary_sha256") == summary_hash:
         return
     config = {
         **summary["config"],
-        **{key: summary[key] for key in (
-            "run_id", "run_name", "task", "agent_version", "git_commit", "git_tag", "git_dirty",
-            "description", "status", "holdout_version", "evaluation_status",
-        )},
+        **{
+            key: summary[key]
+            for key in (
+                "run_id",
+                "run_name",
+                "task",
+                "agent_version",
+                "git_commit",
+                "git_tag",
+                "git_dirty",
+                "description",
+                "status",
+                "holdout_version",
+                "evaluation_status",
+            )
+        },
         "summary_sha256": summary_hash,
-        **{key: audit[key] for key in ("audit_status", "audit_schema_version") if key in audit},
-        fingerprint_key: fingerprint,
     }
     metrics = {}
     for section in ("results", "resources", "quality"):
         for key, value in summary[section].items():
             if value is not None:
                 metrics[f"{section}/{key}"] = int(value) if isinstance(value, bool) else value
-    metrics.update({f"audit/{key}": value for key, value in audit.get("audit_metrics", {}).items() if value is not None})
     if summary["experiments"]:
         rows = [
-            [json.dumps(row[key], ensure_ascii=False) if isinstance(row[key], (dict, list)) else row[key]
-             for key in EXPERIMENT_COLUMNS]
+            [
+                json.dumps(row.get(key), ensure_ascii=False) if isinstance(row.get(key), (dict, list)) else row.get(key)
+                for key in EXPERIMENT_COLUMNS
+            ]
             for row in summary["experiments"]
         ]
         metrics["experiments"] = trackio.Table(columns=list(EXPERIMENT_COLUMNS), data=rows)
     if summary["description"]:
         metrics["description"] = trackio.Markdown(summary["description"])
     trackio.init(
-        project=PROJECT, name=summary["run_id"], group=summary["task"], config=config,
-        resume="allow", auto_log_cpu=False, auto_log_gpu=False, capture_console=False,
+        project=PROJECT,
+        name=summary["run_id"],
+        group=summary["task"],
+        config=config,
+        resume="allow",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+        capture_console=False,
     )
     try:
         trackio.log(metrics)
     finally:
         trackio.finish()
     saved = recorded()
-    if not saved or (saved.config or {}).get(fingerprint_key) != fingerprint:
+    if not saved or (saved.config or {}).get("summary_sha256") != summary_hash:
         raise RuntimeError("Trackio did not confirm the write. Retry using the saved run directory.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_directory", type=Path)
-    parser.add_argument("--leakage-detected", choices=("yes", "no"), help="Result of a host-side audit")
+    parser.add_argument("--write-summary", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     directory = args.run_directory.resolve()
     if not (directory / "run.json").is_file():
         parser.error("Expected a run directory containing run.json")
-    with (directory / ".tracking.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        path = directory / "summary.json"
-        previous = json_object(path)
-        leakage = previous.get("quality", {}).get("leakage_detected")
-        if args.leakage_detected is not None:
-            leakage = args.leakage_detected == "yes"
-        summary, summary_hash = write_summary(directory, leakage_detected=leakage)
-        publish(summary, summary_hash, audit=published_audit(directory, summary["run_id"]))
+    if args.write_summary:
+        with (directory / ".tracking.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            publish_directory(directory, write=True)
+    else:
+        publish_directory(directory)
 
 
 if __name__ == "__main__":

@@ -115,87 +115,57 @@ bash scripts/run_tasks.sh
 ```
 
 To run one split, use `bash scripts/run_tasks.sh task-001` or pass its
-`--holdout-dir` to `scripts/run_task.py`. The agent selects its final model
-using training validation and saves predictions as `/workspace/submission_iterN.csv`
-for each iteration and `/workspace/submission.csv` for the final model. After
-export, the host matches predictions to private labels by `id` and records
-ROC-AUC and any missing or invalid iteration files in `runs/<run_id>/evaluation.json`.
-Available iteration files are scored after a failed agent run if export succeeds.
-Final scoring requires a successful agent run and export. The sequence stops
-if a launcher exits with an error.
+`--holdout-dir` to `scripts/run_task.py`. The executor chooses the final model
+using training validation and writes `/workspace/submission.csv`. It writes
+`/workspace/submission_baseline.csv` in its own successful bash step immediately
+after the baseline. The host saves the first baseline submission at that step.
+After research, the host scores only that saved baseline and the final CSV by
+matching IDs to private labels. Missing predictions yield `null` scores.
+Results appear in `evaluation.json`. Historical per-iteration scores remain readable.
 
-### Evaluation Agent
+### Deterministic evaluation
 
-The launcher creates `summary.json` after research, export and any holdout scoring,
-then runs the Evaluation Agent once in a separate sandbox. The auditor can read
-the summary, research trace, task prompt and any exported workspace. The holdout
-labels stay on the host. A failed research run with a trace can receive an audit
-with partial coverage.
+After research and export, the host builds `summary.json` with the experiment
+journal, baseline and final OOF and holdout AUC, and final-minus-baseline deltas.
+`metric_sources` records where the values came from. For baseline and final OOF,
+a journal entry with `oof_path` pointing to a CSV with ID and target columns
+allows the host to recompute AUC. Otherwise it reports the declared journal value.
+Run metadata includes Git provenance and hashes for the task prompt, agent
+configuration and knowledge tree. Resource totals come from matched trace events
+and include retries, empty responses, protocol errors and truncated completions.
 
-The auditor's model and step budget are in `[evaluation]` in `agents.toml`.
-The optional `provider` setting passes routing options to OpenRouter for the
-auditor. Remove the setting to restore automatic provider selection.
-The auditor allows up to ten attempts at a step that returns empty answers.
-`max_empty_response_retry_delay_seconds` caps the wait between attempts at 8 seconds by default.
-Use `--audit-timeout` to change its wall-clock budget from the default 3600 seconds.
-The auditor writes `evaluation.json` and runs `audit report validate` before finishing.
-The host uses the same validator, derives the counters in
-`runs/<run_id>/audit/evaluation.json`, and renders the Russian Markdown report in
-`audit/evaluation.md`. The auditor's command log and trace are in `audit/`.
-The terminal shows live progress for model calls, retries, shell commands and
-host validation. A status line appears every 30 seconds during long waits.
-The detailed command output stays in `audit/agent.log`.
-Its status is recorded separately in `run.json`. A failed audit still allows
-publication of the research results.
-
-Run just the Evaluation Agent on saved research inputs:
-
-```bash
-.venv/bin/python scripts/run_task.py --audit-only 'runs/<run_id>' --cpus 6 --memory 10g
-```
-
-The launcher prints a new directory under `runs/audit-replays/`. It mounts the
-saved summary, trace, prompt and exported workspace read-only. The new
-`audit/` subdirectory contains the replay trace and report, and `replay.json`
-records its status and input hashes. To profile its resources, pass the
-printed directory to `scripts/audit.py --run ... --trace audit resources`.
-
-The audit sandbox includes the read-only `audit` CLI. The same commands work locally
-on a saved run:
+Use the read-only CLI to inspect a saved run:
 
 ```bash
 run='runs/<run_id>'
-.venv/bin/python scripts/audit.py --run "$run" overview
-.venv/bin/python scripts/audit.py --run "$run" timeline --kind command --errors
+.venv/bin/python scripts/audit.py --run "$run" timeline --agent executor1 --step 7
 .venv/bin/python scripts/audit.py --run "$run" event 114 --field stdout
 .venv/bin/python scripts/audit.py --run "$run" resources --by agent
-.venv/bin/python scripts/audit.py --run "$run" --trace audit resources --by step
-.venv/bin/python scripts/audit.py --run "$run" experiments list
-.venv/bin/python scripts/audit.py --run "$run" experiments diff E0 E1
-.venv/bin/python scripts/audit.py --run "$run" score E0 --predictions workspace/oof_E0.npy --assume-row-order
-.venv/bin/python scripts/audit.py --run "$run" report validate "$run/audit/evaluation.json"
+.venv/bin/python scripts/audit.py --run "$run" experiments
+.venv/bin/python scripts/audit.py --run "$run" score workspace/oof_E0.npy --assume-row-order
 ```
 
-Event references use physical trace line numbers. `timeline`, `resources`, and event
-fields expose an offset for the next page when more data is available. Resource totals
-come from matched requests and responses. Missing measurements are `null`.
-`failed_llm_calls` counts recorded request errors without a response, while
-`empty_responses` counts empty completions. Durations are derived from trace timestamps.
+Trace references are physical line numbers. Positional NPY scoring is a diagnostic
+and returns `conditional_value` with unknown alignment.
 
-`experiments` shows declared values alongside their original journal lines. Use
-`experiments show ID` to see all records with that ID and `experiments duplicates`
-to find duplicate IDs and matching declared configurations.
+### Optional LLM Reviewer
 
-`score` recalculates binary ROC-AUC against the exported `workspace/train.csv`.
-Supply the prediction file explicitly. For CSV, the scorer joins on `id` and
-requires exact ID coverage. Set `--target-column` for additional tasks and
-`--prediction-column` when the prediction header differs from the target.
-Use `--prediction-type decision_score` for finite scores outside the probability range.
-If an ID/fold CSV is available, pass it with `--folds workspace/folds.csv`.
-NPY requires NumPy and has no row IDs. The explicit positional option returns
-`conditional_value` while alignment stays `unknown`. Calculated values describe
-the supplied file and exported labels. Provenance of the experiment and OOF
-protocol still depends on evidence from the trace, code, or artifact registration.
+```bash
+.venv/bin/python scripts/review_run.py --run 'runs/<run_id>'
+```
+
+The Reviewer makes one LLM request with a bounded context containing the summary,
+journal, plans, reports, Python source, compact timeline and available knowledge
+cards referenced in those inputs. The report names limitations of the supplied
+context. Model settings are in `[reviewer]` in `agents.toml`. The script saves
+`review.md`, `trace.jsonl` and `resources.json` in a new directory under
+`runs/reviews/`. Reviewer resources are separate from research metrics.
+Private holdout labels stay outside the review and research inputs.
+
+The top-level `provider` setting in `agents.toml` pins Planner, Executor and
+Reviewer to Cloudflare for the current test, with provider fallback disabled.
+Remove that setting to restore automatic routing. Reviewer prints its progress
+and shows a waiting message every 30 seconds during its request.
 
 ### Trackio
 
@@ -213,30 +183,19 @@ override it with `--task` or record a knowledge revision with `--knowledge-versi
 TRACKIO_DIR="$PWD/runs/.trackio" .venv/bin/trackio show --project nano-swe
 ```
 
-In the dashboard, group by task and compare OOF, holdout and resource metrics
-across runs. Each run has an experiments table when its executors supply
-`workspace/experiments.jsonl`. Compare `results/iteration_N_auc` for the chosen
-experiment's OOF score with `results/iteration_N_holdout_auc` from the host's
-`evaluation.json`. `results/holdout_auc` records the final submission's score.
-Trackio also logs the configured cycle count as `resources/iterations`.
-Unknown values are stored as null in the local summary. Token and cost totals
-require complete usage data from the provider. The sleep count covers explicit
-shell commands visible in the command trace.
-Audit counters are logged on the same run under `audit/<metric>`.
-The local audit JSON keeps unknown or inapplicable counters as `null`.
+In the dashboard, group by task and compare OOF, holdout and resources.
+Each run includes an experiments table when an experiment journal is available.
+Unknown local values are stored as `null`. Token and cost totals require
+complete, matched usage data from the provider.
 
-Import or retry an existing run without training again:
+To republish a saved run to Trackio:
 
 ```bash
-.venv/bin/python scripts/run_tracking.py runs/<run_id>
+.venv/bin/python scripts/run_tracking.py 'runs/<run_id>'
 ```
 
-Use the full path if the run lives elsewhere. A repeat with identical data
-keeps the existing Trackio entry. This command can republish a saved audit.
-If you have audited leakage, append
-`--leakage-detected yes` or `--leakage-detected no`. Old runs may have no
-structured ML results. You can supply an `experiments.jsonl` in the run
-directory using the same format as the executor journal.
+The command uses the saved summary when available and builds an in-memory
+summary for older runs that lack one. Saved runs stay read-only during republishing.
 
 ### Agent versions and releases
 
@@ -255,7 +214,7 @@ After committing and reviewing the release changes, tag that commit. For
 the current project version, the tag command is:
 
 ```bash
-git tag -a 0.2.3 -m "nano-mle 0.2.3"
+git tag -a 0.3.0 -m "nano-mle 0.3.0"
 ```
 
 Push that tag and select it when creating the corresponding GitHub Release.

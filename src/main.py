@@ -1,6 +1,7 @@
 import os
 import argparse
 import tomllib
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -20,11 +21,11 @@ def parse_args():
     task.add_argument("--prompt-file", type=Path, help="Файл с текством задачи")
     parser.add_argument("--trace-file", type=Path, help="Append requests, responses and command results as JSONL")
     parser.add_argument("--cycles", type=int, default=None, help="Сколько циклов выполнить (по умолчанию все из конфига)")
-    parser.add_argument("--evaluate", action="store_true", help="Run only the Evaluation Agent")
+    parser.add_argument("--baseline-snapshot", type=Path, help="Host path for the first completed baseline submission")
     return parser.parse_args()
 
 
-def build_agent(cfg: dict, trace_name: str, client: OpenAI, trace: TraceWriter | None) -> Agent:
+def build_agent(cfg: dict, trace_name: str, client: OpenAI, trace: Callable | None) -> Agent:
     t = partial(trace, agent=trace_name) if trace else None
     chat = make_chat(
         client=client,
@@ -38,7 +39,7 @@ def build_agent(cfg: dict, trace_name: str, client: OpenAI, trace: TraceWriter |
     return Agent(chat=chat, role_prompt=cfg["role_prompt"], max_steps=cfg["max_steps"], trace=t)
 
 
-def run_stage(name: str, cfg: dict, prompt: str, client: OpenAI, trace: TraceWriter | None) -> None:
+def run_stage(name: str, cfg: dict, prompt: str, client: OpenAI, trace: Callable | None) -> None:
     agent = build_agent(cfg, name, client, trace)
     if not agent.run(command=prompt):
         raise SystemExit(f"{name} исчерпал лимит шагов")
@@ -65,6 +66,26 @@ def resolve_cycles(config: dict, limit: int | None) -> list[dict]:
     ]
 
 
+def baseline_trace(trace, snapshot):
+    def record(event, **data):
+        if trace:
+            trace(event, **data)
+        if event != "command_result" or data["exit_code"] != 0 or snapshot.exists():
+            return
+        result = run(
+            "test -f submission_baseline.csv && test -s submission_baseline.csv "
+            "&& test ! -L submission_baseline.csv && cat submission_baseline.csv", text=False,
+        )
+        if result.returncode == 0 and result.stdout:
+            pending = snapshot.with_suffix(".tmp")
+            pending.write_bytes(result.stdout)
+            pending.replace(snapshot)
+            if trace:
+                trace("baseline_saved", agent=data["agent"], step=data["step"], source=snapshot.name)
+
+    return record
+
+
 def main() -> None:
     args = parse_args()
     load_dotenv()
@@ -77,15 +98,7 @@ def main() -> None:
         raise SystemExit("Текст задачи не должен быть пустым")
 
     trace = TraceWriter(args.trace_file) if args.trace_file else None
-    if args.evaluate:
-        if args.cycles is not None:
-            raise SystemExit("--cycles несовместим с --evaluate")
-        evaluation = config["evaluation"]
-        role_prompt = (config_path.parent / evaluation["role_prompt_file"]).read_text(encoding="utf-8")
-        client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL"))
-        run_stage("evaluation", {**evaluation, "role_prompt": role_prompt}, prompt, client, trace)
-        return
-
+    executor_trace = baseline_trace(trace, args.baseline_snapshot) if args.baseline_snapshot else trace
     cycles = resolve_cycles(config, args.cycles)
     if trace:
         stages = [
@@ -98,6 +111,8 @@ def main() -> None:
             "iterations": len(stages),
             "model": models[0] if len(models) == 1 else models,
         }
+        if "provider" in config:
+            config_summary["provider"] = config["provider"]
         for role in ("planner", "executor"):
             budgets = [stage[role]["max_steps"] for stage in stages]
             config_summary[f"{role}_steps"] = budgets[0] if len(set(budgets)) == 1 else budgets
@@ -118,8 +133,8 @@ def main() -> None:
             context += f"\nПуть к исследовательскому плану текущей итерации — {plan}."
 
         for role, cfg in (("planner", planner), ("executor", cycle["executor"])):
-            stage = {**cfg, "role_prompt": cfg["role_prompt"] + context}
-            run_stage(f"{role}{i}", stage, prompt, client, trace)
+            stage = {**cfg, "role_prompt": cfg["role_prompt"] + context, "provider": config.get("provider")}
+            run_stage(f"{role}{i}", stage, prompt, client, executor_trace if role == "executor" else trace)
 
 
 if __name__ == "__main__":

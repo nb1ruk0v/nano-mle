@@ -1,5 +1,6 @@
 import csv
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -78,6 +79,16 @@ class HoldoutTests(unittest.TestCase):
         self.assertEqual(result["status"], "scored")
         self.assertEqual(json.loads((self.run_dir / "evaluation.json").read_text()), result)
 
+    def test_generic_input_cannot_export_prepared_holdout_labels(self):
+        launcher = Path(__file__).resolve().parents[1] / "scripts/run_task.py"
+        result = subprocess.run(
+            [sys.executable, str(launcher), "--input-dir", str(self.split.root), "--prompt", "test",
+             "--knowledge-dir", str(self.split.input_dir)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("holdout_targets.csv", result.stderr)
+
     def test_invalid_submission_and_failed_agent_do_not_get_scores(self):
         first = self.labels[0]["id"]
         rows = [(0.5, row["id"]) for row in self.labels]
@@ -92,35 +103,20 @@ class HoldoutTests(unittest.TestCase):
         self.assertEqual(result["status"], "skipped")
         self.assertIsNone(result["holdout_auc"])
 
-    def test_scores_exported_iterations_independently_of_final_submission(self):
-        trace = {"event": "run_config", "config": {"iterations": 3}}
-        (self.run_dir / "trace.jsonl").write_text(json.dumps(trace) + "\n", encoding="utf-8")
+    def test_scores_only_frozen_baseline_and_final_submission(self):
         rows = [(row["is_fraud"], row["id"]) for row in self.labels]
+        baseline = self.run_dir / "submission_baseline.csv"
+        self.write_submission(rows, baseline)
+        self.write_submission([(0.5, row_id) for _, row_id in rows], self.submission.with_name(baseline.name))
         self.write_submission(rows, self.submission.with_name("submission_iter1.csv"))
-        self.write_submission(rows[:-1], self.submission.with_name("submission_iter3.csv"))
-        self.write_submission(rows, self.submission.with_name("submission_iter4.csv"))
         self.write_submission([(0.5, row_id) for _, row_id in rows])
 
         result = evaluate_run(self.split, self.run_dir, exported=True, agent_exit_code=0)
         self.assertEqual(result["holdout_auc"], 0.5)
-        iterations = result["iterations"]
-        self.assertEqual({number: entry["status"] for number, entry in iterations.items()}, {
-            "1": "scored", "2": "missing", "3": "error",
-        })
-        self.assertEqual(iterations["1"]["holdout_auc"], 1.0)
-        self.assertNotEqual(iterations["1"]["submission_sha256"], result["submission_sha256"])
-        self.assertIn("submission_iter3.csv", iterations["3"]["reason"])
-        self.assertEqual(json.loads((self.run_dir / "evaluation.json").read_text()), result)
-
-        self.submission.unlink()
+        self.assertEqual(result["baseline"]["holdout_auc"], 1.0)
+        self.assertNotIn("iterations", result)
+        self.assertNotEqual(result["baseline"]["submission_sha256"], result["submission_sha256"])
+        baseline.unlink()
         result = evaluate_run(self.split, self.run_dir, exported=True, agent_exit_code=0)
-        self.assertEqual(result["status"], "error")
-        self.assertEqual(result["iterations"], iterations)
-
-        result = evaluate_run(self.split, self.run_dir, exported=True, agent_exit_code=1)
-        self.assertEqual(result["status"], "skipped")
-        self.assertEqual(result["iterations"], iterations)
-
-        result = evaluate_run(self.split, self.run_dir, exported=False, agent_exit_code=0)
-        self.assertEqual(result["status"], "skipped")
-        self.assertEqual(result["iterations"], {})
+        self.assertEqual(result["baseline"]["status"], "missing")
+        self.assertIsNone(result["baseline"]["holdout_auc"])

@@ -44,26 +44,6 @@ def agent_name(row):
     return name if isinstance(name, str) and name else None
 
 
-def overview(events, source):
-    by_type = Counter()
-    by_agent = Counter()
-    invalid = 0
-    for _, row in events:
-        if row is None:
-            invalid += 1
-            continue
-        by_type[event_type(row)] += 1
-        if agent := agent_name(row):
-            by_agent[agent] += 1
-    return {
-        "source": source,
-        "events": by_type.total(),
-        "invalid_lines": invalid,
-        "by_type": dict(by_type),
-        "by_agent": dict(by_agent),
-    }
-
-
 def event_reference(row, source, line_number):
     return {
         "source": source,
@@ -96,7 +76,19 @@ def show_event(events, source, number, field, offset):
     raise ValueError(f"{source}:{number}: event not found")
 
 
-def timeline(events, source, agent, kind, errors, limit, offset):
+def preview(text: str, limit: int = 500) -> str:
+    if len(text) <= limit:
+        return text
+    marker = "\n...[truncated]...\n"
+    budget = limit - len(marker)
+    if budget <= 0:
+        return text[:limit]
+    head = budget // 3
+    tail = budget - head
+    return text[:head] + marker + text[-tail:]
+
+
+def timeline(events, source, agent, kind, errors, limit, offset, *, step=None):
     page = []
     matched = invalid = 0
     for line, row in events:
@@ -106,12 +98,18 @@ def timeline(events, source, agent, kind, errors, limit, offset):
         name = event_type(row)
         if agent is not None and agent_name(row) != agent:
             continue
+        if step is not None and row.get("step") != step:
+            continue
         if kind is not None and name not in kind:
             continue
         if errors and not (name in {"model_error", "protocol_error"} or command_failed(name, row)):
             continue
         if offset <= matched < offset + limit:
-            page.append(event_reference(row, source, line))
+            event = event_reference(row, source, line)
+            for field in ("command", "stdout", "stderr", "error"):
+                if isinstance(value := row.get(field), str) and value:
+                    event[field] = preview(value, limit=700 if field == "command" else 500)
+            page.append(event)
         matched += 1
     return {
         "events": page,
@@ -210,6 +208,10 @@ class ResourceProfile:
             attempt = positive_int(row.get("attempt"))
             if kind == "model_request" and attempt is not None and attempt > 1:
                 self.counts["retry_requests"] += 1
+            if kind == "model_response":
+                choices = as_dict(row.get("response")).get("choices")
+                if isinstance(choices, list) and choices and as_dict(choices[0]).get("finish_reason") == "length":
+                    self.counts["truncated_completions"] += 1
             if kind == "model_retry" or step is None or attempt is None:
                 return
             response = as_dict(row.get("response"))
@@ -270,6 +272,7 @@ class ResourceProfile:
             "unknown_llm_outcomes": calls - successful - failed - empty,
             "retry_requests": self.counts["retry_requests"],
             "retry_events": self.counts["model_retry"],
+            "truncated_completions": self.counts["truncated_completions"],
             **totals,
             "responses_with_matched_requests": len(usage_rows),
             "max_input_tokens_observed": max(observed_input, default=None),

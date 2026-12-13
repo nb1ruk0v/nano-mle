@@ -29,20 +29,32 @@ class AuditTraceTests(unittest.TestCase):
         self.trace.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
     def test_timeline_preserves_lines_and_pages_stdout(self):
+        command = "cat > train.py <<'PY'\n" + "x" * 2500 + "\nPY\npython train.py E1"
+        stdout = "loading data\n" + "a" * 2500 + "\nOOF 0.944 · saved predictions"
+        stderr = "Traceback (most recent call last):\n" + "b" * 1000 + "\nValueError: invalid fold"
         self.trace.write_bytes(
             b'{"event":"model_request","request":{"messages":["history"]}}\n'
             b'\n{invalid}\n{"event":"new_event"}\n'
-            + json.dumps({"event": "command_result", "exit_code": 1, "stdout": "a" * 2500}).encode()
+            + json.dumps({"event": "command_result", "exit_code": 1, "command": command, "stdout": stdout,
+                          "stderr": stderr}).encode()
             + b'\n{"event":"protocol_error"}\n'
         )
-        overview = self.audit("overview")
-        self.assertEqual(overview["events"], 4)
-        self.assertEqual(overview["invalid_lines"], 1)
-        self.assertEqual(overview["by_type"]["new_event"], 1)
         errors = self.audit("timeline", "--errors", "--limit", "1")
+        self.assertEqual(errors["invalid_lines"], 1)
         self.assertEqual(errors["events"][0]["line_number"], 5)
-        self.assertEqual(errors["matched"], 2)
-        self.assertEqual(errors["next_offset"], 1)
+        self.assertEqual(errors["matched"], 1)
+        event = errors["events"][0]
+        for field, start, end, limit in (
+            ("command", "cat > train.py", "python train.py E1", 700),
+            ("stdout", "loading data", "OOF 0.944 · saved predictions", 500),
+            ("stderr", "Traceback", "ValueError: invalid fold", 500),
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(len(event[field]), limit)
+                head, tail = event[field].split("\n...[truncated]...\n")
+                self.assertTrue(head.startswith(start))
+                self.assertTrue(tail.endswith(end))
+                self.assertGreater(len(tail), len(head))
         self.assertNotIn("request", self.audit("event", "1"))
         self.audit("event", "3", exit_code=3)
         self.audit("event", "40", exit_code=3)
@@ -50,7 +62,7 @@ class AuditTraceTests(unittest.TestCase):
         self.assertEqual(len(page["text"]), 2000)
         self.assertEqual(page["next_offset"], 2000)
         page = self.audit("event", "5", "--field", "stdout", "--offset", "2000")
-        self.assertEqual(len(page["text"]), 500)
+        self.assertEqual(page["text"], stdout[2000:])
         self.assertIsNone(page["next_offset"])
 
     def test_resources_pair_retries_and_overlapping_calls(self):
@@ -77,7 +89,13 @@ class AuditTraceTests(unittest.TestCase):
             [
                 llm("model_request", "planner1", 1, 0),
                 llm("model_request", "executor2", 1, 1),
-                llm("model_response", "planner1", 1, 2, response={"choices": [], "usage": usage}),
+                llm(
+                    "model_response",
+                    "planner1",
+                    1,
+                    2,
+                    response={"choices": [{"finish_reason": "length", "message": {"content": None}}], "usage": usage},
+                ),
                 llm("model_retry", "planner1", 1, 2),
                 llm("model_request", "planner1", 2, 3),
                 llm("model_response", "executor2", 1, 4, response={"choices": [], "usage": usage}),
@@ -97,6 +115,7 @@ class AuditTraceTests(unittest.TestCase):
         self.assertEqual(total["successful_llm_calls"], 1)
         self.assertEqual(total["empty_responses"], 2)
         self.assertEqual(total["retry_requests"], 1)
+        self.assertEqual(total["truncated_completions"], 1)
         self.assertEqual(total["failed_llm_calls"], 0)
         self.assertEqual(total["model_error_events"], 1)
         self.assertEqual(total["total_tokens"], 36)

@@ -2,7 +2,7 @@ import os
 import subprocess
 
 
-def run(command: str):
+def run(command: str, *, text: bool = True):
     container_name = os.getenv("NANO_SWE_CONTAINER")
     if not container_name:
         raise RuntimeError("Контейнер не задан. Запустите агента через scripts/run_task.py")
@@ -27,8 +27,8 @@ def run(command: str):
             command,
         ],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="backslashreplace",
+        text=text,
+        encoding="utf-8" if text else None,
+        errors="backslashreplace" if text else None,
         timeout=timeout + 15,
     )
