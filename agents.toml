@@ -1,4 +1,13 @@
-iterations = 4
+iterations = 1
+
+[evaluation]
+model = "deepseek/deepseek-v4.1-flash-1017"
+provider = { only = ["cloudflare"], allow_fallbacks = false }
+max_steps = 50
+max_empty_response_retry_delay_seconds = 8
+max_tokens = 24576
+reasoning_effort = "high"
+role_prompt_file = "prompts/evaluation.md"
 
 [[cycles]]
 

@@ -12,6 +12,10 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from audit_experiments import configuration_json
+from audit_report import AUDIT_STATUSES, METRIC_NAMES, SCHEMA_VERSION
+from audit_trace import read_events
+
 PROJECT = "nano-swe"
 TRACKIO_DIR = Path(__file__).resolve().parents[1] / "runs" / ".trackio"
 EXPERIMENT_PROMPT = """
@@ -55,16 +59,11 @@ def json_object(path):
 
 def json_lines(path):
     if path.is_file():
-        with path.open(encoding="utf-8") as stream:
-            for line_number, line in enumerate(stream, start=1):
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    print(f"{path.name}:{line_number}: invalid JSON, skipping", file=sys.stderr)
-                    continue
-                if isinstance(row, dict):
+        with path.open("rb") as stream:
+            for line_number, row in read_events(stream):
+                if row is None:
+                    print(f"{path.name}:{line_number}: invalid JSON object, skipping", file=sys.stderr)
+                else:
                     yield row
 
 
@@ -155,11 +154,8 @@ def read_experiments(path):
             entry["oof_auc"] = auc if status == "completed" and finite_number(auc) and 0 <= auc <= 1 else None
             fits = entry["model_fits"]
             entry["model_fits"] = fits if type(fits) is int and fits >= 0 else None
-            model, features, params = (row.get(key) for key in ("ml_model", "feature_set", "params"))
-            entry["config_key"] = None
-            if isinstance(model, str) and model and isinstance(features, str) and features and isinstance(params, dict):
-                canonical = json.dumps([model, features, params], sort_keys=True, ensure_ascii=False)
-                entry["config_key"] = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+            canonical = configuration_json(row)
+            entry["config_key"] = hashlib.sha256(canonical.encode()).hexdigest()[:16] if canonical else None
             experiments[exp_id] = entry
     return experiments, selections
 
@@ -213,6 +209,9 @@ def build_summary(directory, *, leakage_detected=None):
     status = metadata.get("status")
     if launcher_exit_code is not None:
         status = "succeeded" if launcher_exit_code == 0 else "failed"
+    knowledge_status = "unknown"
+    if "knowledge_dir" in metadata:
+        knowledge_status = "mounted" if metadata["knowledge_dir"] is not None else "absent"
     return {
         "run_id": metadata.get("run_id", directory.name),
         "run_name": metadata.get("run_name"),
@@ -229,6 +228,8 @@ def build_summary(directory, *, leakage_detected=None):
             **dict.fromkeys(("model", "architecture", "iterations", "planner_steps", "executor_steps")),
             **config,
             "knowledge_version": metadata.get("knowledge_version"),
+            "knowledge_base_status": knowledge_status,
+            "knowledge_inventory_size": metadata.get("knowledge_inventory_size"),
         },
         "results": results,
         "resources": resources,
@@ -242,7 +243,43 @@ def build_summary(directory, *, leakage_detected=None):
     }
 
 
-def publish(summary, summary_hash):
+def write_summary(directory, *, leakage_detected=None):
+    summary = build_summary(directory, leakage_detected=leakage_detected)
+    payload = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    path = directory / "summary.json"
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(payload, encoding="utf-8")
+    temporary.replace(path)
+    return summary, hashlib.sha256(payload.encode()).hexdigest()
+
+
+def published_audit(directory, run_id):
+    metadata = json_object(directory / "run.json")
+    status = metadata.get("audit_status")
+    if status not in AUDIT_STATUSES:
+        return {"audit_status": status} if status in ("failed", "skipped") else {}
+    try:
+        report = json_object(directory / "audit/evaluation.json")
+        metrics = report.get("metrics")
+        if (
+            report.get("schema_version") != SCHEMA_VERSION or report.get("run_id") != run_id
+            or report.get("evaluation_status") != status
+            or not (directory / "audit/evaluation.md").is_file()
+            or not isinstance(metrics, dict) or metrics.keys() != set(METRIC_NAMES)
+            or any(value is not None and (type(value) is not int or value < 0) for value in metrics.values())
+        ):
+            raise ValueError("Invalid or incomplete final report")
+    except (OSError, ValueError) as exc:
+        print(f"Не удалось прочитать результаты аудита для {run_id}: {exc}", file=sys.stderr)
+        return {"audit_status": "failed"}
+    return {
+        "audit_status": status,
+        "audit_schema_version": SCHEMA_VERSION,
+        "audit_metrics": metrics,
+    }
+
+
+def publish(summary, summary_hash, *, audit=None):
     os.environ.setdefault("TRACKIO_DIR", str(TRACKIO_DIR))
     os.environ["TRACKIO_STORAGE_MODE"] = "sqlite"
     os.environ["TRACKIO_RECORD_PROVENANCE"] = "0"
@@ -256,8 +293,15 @@ def publish(summary, summary_hash):
         except ValueError:  # Project does not exist on the first write.
             return None
 
+    audit = audit or {}
+    fingerprint_key = "summary_sha256"
+    fingerprint = summary_hash
+    if audit:
+        fingerprint_key = "publication_sha256"
+        payload = json.dumps([summary_hash, audit], sort_keys=True, allow_nan=False)
+        fingerprint = hashlib.sha256(payload.encode()).hexdigest()
     existing = recorded()
-    if existing and (existing.config or {}).get("summary_sha256") == summary_hash:
+    if existing and (existing.config or {}).get(fingerprint_key) == fingerprint:
         return
     config = {
         **summary["config"],
@@ -266,12 +310,15 @@ def publish(summary, summary_hash):
             "description", "status", "holdout_version", "evaluation_status",
         )},
         "summary_sha256": summary_hash,
+        **{key: audit[key] for key in ("audit_status", "audit_schema_version") if key in audit},
+        fingerprint_key: fingerprint,
     }
     metrics = {}
     for section in ("results", "resources", "quality"):
         for key, value in summary[section].items():
             if value is not None:
                 metrics[f"{section}/{key}"] = int(value) if isinstance(value, bool) else value
+    metrics.update({f"audit/{key}": value for key, value in audit.get("audit_metrics", {}).items() if value is not None})
     if summary["experiments"]:
         rows = [
             [json.dumps(row[key], ensure_ascii=False) if isinstance(row[key], (dict, list)) else row[key]
@@ -290,7 +337,7 @@ def publish(summary, summary_hash):
     finally:
         trackio.finish()
     saved = recorded()
-    if not saved or (saved.config or {}).get("summary_sha256") != summary_hash:
+    if not saved or (saved.config or {}).get(fingerprint_key) != fingerprint:
         raise RuntimeError("Trackio did not confirm the write. Retry using the saved run directory.")
 
 
@@ -309,12 +356,8 @@ def main():
         leakage = previous.get("quality", {}).get("leakage_detected")
         if args.leakage_detected is not None:
             leakage = args.leakage_detected == "yes"
-        summary = build_summary(directory, leakage_detected=leakage)
-        payload = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-        temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(payload, encoding="utf-8")
-        temporary.replace(path)
-        publish(summary, hashlib.sha256(payload.encode()).hexdigest())
+        summary, summary_hash = write_summary(directory, leakage_detected=leakage)
+        publish(summary, summary_hash, audit=published_audit(directory, summary["run_id"]))
 
 
 if __name__ == "__main__":

@@ -2,21 +2,20 @@
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import random
 from dataclasses import dataclass
-from itertools import groupby
-from operator import itemgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from ml_metrics import BINARY_TARGETS as TARGETS
+from ml_metrics import binary_label, prediction_value, read_column, roc_auc, sha256
 
 REPO = Path(__file__).resolve().parents[1]
 SPLIT_NAME = "holdout-v1"
 FRACTION = 0.15
 SEED = 42
-TARGETS = {"task-001": "is_fraud", "task-002": "satisfaction"}
 INPUT_FILES = {"train.csv", "test.csv", "sample_submission.csv", "task.txt"}
 
 
@@ -35,21 +34,6 @@ class HoldoutSplit:
     @property
     def targets_file(self) -> Path:
         return self.root / "private" / "holdout_targets.csv"
-
-
-def sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def binary_label(value: str) -> int:
-    match value.strip().lower():
-        case "1" | "1.0" | "true":
-            return 1
-        case "0" | "0.0" | "false":
-            return 0
-        case _:
-            raise ValueError("Ожидалась бинарная метка (0/1 или False/True)")
 
 
 def stratified_indices(labels: list[int]) -> set[int]:
@@ -171,28 +155,11 @@ def load_split(root: Path) -> HoldoutSplit:
 
 
 def read_values(path: Path, target: str, parse_value) -> dict:
-    values = {}
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.reader(stream, strict=True)
-        columns = next(reader, [])
-        if len(columns) != 2 or set(columns) != {"id", target}:
-            raise ValueError(f"{path.name}: ожидаются ровно две колонки, id и {target}")
-        id_index, target_index = columns.index("id"), columns.index(target)
-        for line, row in enumerate(reader, start=2):
-            if len(row) != 2 or not row[id_index].strip() or row[id_index] in values:
-                raise ValueError(f"{path.name}: неверное число колонок, пустой или повторный id в строке {line}")
-            try:
-                values[row[id_index]] = parse_value(row[target_index])
-            except ValueError as exc:
-                raise ValueError(f"{path.name}: недопустимое значение в строке {line}") from exc
-    return values
+    return read_column(path, "id", target, parse_value, exact_schema=True)
 
 
 def probability(value: str) -> float:
-    score = float(value)
-    if not 0 <= score <= 1:
-        raise ValueError("Ожидалась конечная вероятность от 0 до 1")
-    return score
+    return prediction_value(value, probability=True)
 
 
 def score_submission(split: HoldoutSplit, submission: Path) -> float:
@@ -207,19 +174,10 @@ def score_submission(split: HoldoutSplit, submission: Path) -> float:
         extra = len(scores.keys() - labels.keys())
         raise ValueError(f"Набор id в {submission.name} отличается от holdout: пропущено {missing}, лишних {extra}")
 
-    # AUC is the fraction of correctly ordered positive-negative pairs, with half credit for ties.
-    negatives_below = positives = twice_wins = 0
-    ranked = sorted((score, labels[row_id]) for row_id, score in scores.items())
-    for _, group in groupby(ranked, key=itemgetter(0)):
-        group_labels = [label for _, label in group]
-        group_positives = sum(group_labels)
-        group_negatives = len(group_labels) - group_positives
-        twice_wins += group_positives * (2 * negatives_below + group_negatives)
-        positives += group_positives
-        negatives_below += group_negatives
-    if not positives or not negatives_below:
+    value = roc_auc((score, labels[row_id]) for row_id, score in scores.items())
+    if value is None:
         raise ValueError("Для ROC-AUC нужны оба класса")
-    return twice_wins / (2 * positives * negatives_below)
+    return value
 
 
 def main() -> None:

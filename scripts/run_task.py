@@ -3,6 +3,7 @@
 import argparse
 import csv
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 import math
@@ -15,10 +16,29 @@ import tomllib
 import uuid
 from time import perf_counter
 
+from audit_progress import run_with_audit_progress
+from audit_report import REPORT_SIZE_LIMIT, parse_report, render_report, validate_report
 from holdout import load_split, score_submission, sha256
-from run_tracking import EXPERIMENT_PROMPT, json_lines
+from run_tracking import EXPERIMENT_PROMPT, json_lines, json_object, write_summary
 
 REPO = Path(__file__).resolve().parents[1]
+AUDIT_INPUTS = ("summary.json", "trace.jsonl", "prompt.txt")
+AUDIT_TOOLKIT = (
+    ("audit.py", "audit"),
+    ("audit_experiments.py", "audit_experiments.py"),
+    ("audit_report.py", "audit_report.py"),
+    ("audit_score.py", "audit_score.py"),
+    ("audit_trace.py", "audit_trace.py"),
+    ("ml_metrics.py", "ml_metrics.py"),
+)
+AUDIT_TASK = (
+    "Проведи ретроспективный аудит запуска. Входы находятся в /audit-input, "
+    "запиши и проверь /workspace/evaluation.json."
+)
+
+
+def new_run_id():
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
 
 
 def agent_version_metadata(repo: Path, version_override: str | None = None) -> dict:
@@ -53,6 +73,25 @@ def agent_version_metadata(repo: Path, version_override: str | None = None) -> d
     status = git("status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
     metadata.update(git_commit=commit, git_tag=tag or None, git_dirty=None if status is None else bool(status))
     return metadata
+
+
+def knowledge_inventory_size(directory):
+    if directory is None:
+        return None
+    try:
+        with (directory / "index.jsonl").open(encoding="utf-8") as file:
+            ids = set()
+            for line in file:
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                key = entry.get("id") if isinstance(entry, dict) else None
+                if not isinstance(key, str) or not key.strip():
+                    return None
+                ids.add(key)
+            return len(ids)
+    except (OSError, ValueError):
+        return None
 
 
 def copy_input(source, name, io_timeout=600):
@@ -188,6 +227,138 @@ def evaluate_run(split, destination, *, exported, agent_exit_code):
     return result
 
 
+def read_audit_output(name, filename, timeout):
+    limit = REPORT_SIZE_LIMIT
+    result = subprocess.run(
+        [
+            "docker", "exec", name, "bash", "-c",
+            'test -f "$1" && test ! -L "$1" && head -c "$2" -- "$1"',
+            "read-audit-output", f"/workspace/{filename}", str(limit + 1),
+        ],
+        capture_output=True, timeout=timeout,
+    )
+    if result.returncode or not result.stdout.strip():
+        raise ValueError(f"Evaluation Agent не создал непустой {filename}")
+    if len(result.stdout) > limit:
+        raise ValueError(f"Файл аудита {filename} превышает 2 MiB")
+    return result.stdout
+
+
+def audit_run(destination, name, args, resources, *, exported):
+    with (destination / ".tracking.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = json_object(destination / "summary.json")
+        summary, _ = write_summary(
+            destination, leakage_detected=previous.get("quality", {}).get("leakage_detected"),
+        )
+    return run_auditor(destination, destination / "audit", name, args, resources, summary, exported=exported)
+
+
+def run_auditor(source_run, audit_dir, name, args, resources, summary, *, exported):
+    audit_dir.mkdir()
+    audit_name = f"{name}-audit"
+    container = container_args(audit_name, args.image, knowledge_dir=None, **resources)
+    inputs = (*AUDIT_INPUTS, "workspace") if exported else AUDIT_INPUTS
+    for path in inputs:
+        container[-1:-1] = [
+            "--mount", f"type=bind,source={source_run / path},destination=/audit-input/{path},readonly",
+        ]
+    for source, target in AUDIT_TOOLKIT:
+        container[-1:-1] = [
+            "--mount", f"type=bind,source={REPO / 'scripts' / source},destination=/usr/local/bin/{target},readonly",
+        ]
+    env = dict(
+        os.environ,
+        NANO_SWE_CONTAINER=audit_name,
+        PYTHONUNBUFFERED="1",
+        NANO_SWE_COMMAND_TIMEOUT=str(min(args.command_timeout, 60)),
+    )
+    try:
+        print(f"[Аудит] Запуск контейнера · подробный лог {audit_dir / 'agent.log'}", flush=True)
+        docker(*container)
+        trace_path = audit_dir / "trace.jsonl"
+        with (audit_dir / "agent.log").open("w", encoding="utf-8") as log:
+            returncode = run_with_audit_progress(
+                [
+                    sys.executable, str(REPO / "src/main.py"), "--evaluate", "--prompt", AUDIT_TASK,
+                    "--trace-file", str(trace_path),
+                ],
+                cwd=REPO, env=env, log=log, trace_path=trace_path, timeout=args.audit_timeout,
+            )
+        if returncode:
+            raise RuntimeError(f"Evaluation Agent завершился с кодом {returncode}. См. {audit_dir / 'agent.log'}")
+        print("[Аудит] Проверка отчёта на хосте", flush=True)
+        report = parse_report(read_audit_output(audit_name, "evaluation.json", args.io_timeout))
+        report["metrics"] = validate_report(report, source_run, summary, exported=exported)
+        payload = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        markdown = audit_dir / "evaluation.md.tmp"
+        pending = audit_dir / "evaluation.json.tmp"
+        markdown.write_text(render_report(report), encoding="utf-8")
+        pending.write_text(payload, encoding="utf-8")
+        markdown.replace(audit_dir / "evaluation.md")
+        pending.replace(audit_dir / "evaluation.json")
+        print(f"[Аудит] Отчёт сохранён · {audit_dir / 'evaluation.md'}", flush=True)
+        return report["evaluation_status"]
+    finally:
+        try:
+            docker("rm", "-f", "-v", audit_name)
+        except Exception as exc:
+            print(f"Проверьте удаление контейнера {audit_name}: {exc}", file=sys.stderr)
+
+
+def replay_audit(args, resources):
+    source_run = args.audit_only.resolve(strict=True)
+    for filename in AUDIT_INPUTS:
+        path = source_run / filename
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            raise ValueError(f"Нужен непустой файл {path}")
+    summary = json_object(source_run / "summary.json")
+    if (
+        not {"run_id", "task", "config"} <= summary.keys()
+        or not isinstance(summary["config"], dict)
+        or "knowledge_base_status" not in summary["config"]
+    ):
+        raise ValueError("summary.json должен содержать run_id, task и config.knowledge_base_status")
+    workspace = source_run / "workspace"
+    if workspace.is_symlink():
+        raise ValueError(f"Workspace должен быть обычным каталогом: {workspace}")
+    exported = workspace.is_dir()
+    replay_id = new_run_id()
+    destination = args.runs_dir.resolve() / "audit-replays" / replay_id
+    if destination.is_relative_to(source_run):
+        raise ValueError("Каталог результатов аудита должен быть вне исходного запуска")
+    metadata = {
+        "replay_id": replay_id,
+        "source_run": str(source_run),
+        "source_run_id": summary["run_id"],
+        "inputs_sha256": {name: sha256(source_run / name) for name in AUDIT_INPUTS},
+        "toolkit_sha256": {name: sha256(REPO / "scripts" / name) for name, _ in AUDIT_TOOLKIT},
+        "workspace_available": exported,
+        "description": args.description,
+        "image": args.image,
+        "resources": {**resources, "audit_timeout": args.audit_timeout},
+        **agent_version_metadata(REPO, args.agent_version),
+        "audit_status": "interrupted",
+    }
+    destination.mkdir(parents=True)
+    print(f"Результаты повторного аудита: {destination}", flush=True)
+    started = perf_counter()
+    try:
+        metadata["audit_status"] = run_auditor(
+            source_run, destination / "audit", f"nano-mle-{replay_id.lower()}",
+            args, resources, summary, exported=exported,
+        )
+    except Exception as exc:
+        metadata.update(audit_status="failed", audit_error=str(exc))
+        print(f"Не удалось завершить повторный аудит: {exc}", file=sys.stderr)
+    finally:
+        metadata["audit_duration_seconds"] = perf_counter() - started
+        (destination / "replay.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+        )
+    return int(metadata["audit_status"] == "failed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     task = parser.add_mutually_exclusive_group()
@@ -198,6 +369,7 @@ def main():
     inputs.add_argument(
         "--holdout-dir", type=Path, help="Prepared split. Uses its own task.txt and scores submissions on the host"
     )
+    inputs.add_argument("--audit-only", type=Path, help="Run the auditor against a saved research run")
     parser.add_argument("--runs-dir", type=Path, default=REPO / "runs")
     parser.add_argument(
         "--knowledge-dir", type=Path,
@@ -210,6 +382,7 @@ def main():
     parser.add_argument("--tmp-size", default="1g", help="RAM-backed /tmp limit (default: 1g)")
     parser.add_argument("--shm-size", default="1g", help="Shared memory limit (default: 1g)")
     parser.add_argument("--command-timeout", type=int, default=1800, help="Seconds per shell command (default: 1800)")
+    parser.add_argument("--audit-timeout", type=int, default=3600, help="Seconds for the Evaluation Agent (default: 3600)")
     parser.add_argument("--io-timeout", type=int, default=600, help="Seconds per file transfer (default: 600)")
     parser.add_argument("--max-export-gb", type=int, default=20, help="Maximum extracted output in GiB (default: 20)")
     parser.add_argument("--task", help="Task label for the run summary")
@@ -218,6 +391,22 @@ def main():
     parser.add_argument("--agent-version", help="Override the version label recorded for this run")
     parser.add_argument("--knowledge-version", help="Version label of the knowledge supplied to the agent")
     args = parser.parse_args()
+    if (
+        not math.isfinite(args.cpus)
+        or args.cpus <= 0
+        or min(args.pids_limit, args.command_timeout, args.audit_timeout, args.io_timeout, args.max_export_gb) < 1
+    ):
+        parser.error("Лимиты CPU, процессов, времени и экспорта должны быть положительными")
+    resources = {key: getattr(args, key) for key in ("memory", "cpus", "pids_limit", "tmp_size", "shm_size")}
+    if args.audit_only is not None:
+        setup_options = (args.prompt, args.prompt_file, args.knowledge_dir, args.task, args.knowledge_version)
+        if any(value is not None for value in setup_options):
+            parser.error("--audit-only использует prompt, метаданные задачи и workspace сохранённого запуска")
+        try:
+            return replay_audit(args, resources)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+
     split = None
     knowledge_dir = args.knowledge_dir
     if args.holdout_dir is not None:
@@ -249,12 +438,6 @@ def main():
         parser.error("Нужна непустая задача")
     if split:
         prompt = prompt.rstrip() + EXPERIMENT_PROMPT
-    if (
-        not math.isfinite(args.cpus)
-        or args.cpus <= 0
-        or min(args.pids_limit, args.command_timeout, args.io_timeout, args.max_export_gb) < 1
-    ):
-        parser.error("Лимиты CPU, процессов, времени и экспорта должны быть положительными")
     for path in source.rglob("*"):
         if (
             path.is_symlink()
@@ -262,7 +445,7 @@ def main():
             or (path.name == ".env" or path.name.startswith(".env.") and path.name != ".env.example")
         ):
             parser.error(f"Уберите из входного каталога секреты/служебные файлы/ссылки: {path}")
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+    run_id = new_run_id()
     destination = args.runs_dir.resolve() / run_id
     if destination.is_relative_to(source):
         parser.error("Каталог результатов не должен находиться внутри --input-dir")
@@ -285,7 +468,7 @@ def main():
         "status": "starting",
     }
     metadata["knowledge_dir"] = str(knowledge_dir) if knowledge_dir is not None else None
-    resources = {key: getattr(args, key) for key in ("memory", "cpus", "pids_limit", "tmp_size", "shm_size")}
+    metadata["knowledge_inventory_size"] = knowledge_inventory_size(knowledge_dir)
     metadata["resources"] = dict(
         resources, command_timeout=args.command_timeout, io_timeout=args.io_timeout, max_export_gb=args.max_export_gb
     )
@@ -293,6 +476,7 @@ def main():
     child = None
     agent_started = None
     exported = False
+    interrupted = False
     exit_code = 1
     try:
         docker(*container_args(name, args.image, knowledge_dir=knowledge_dir, **resources))
@@ -329,6 +513,7 @@ def main():
             exit_code = child.wait()
         metadata.update(status="finished", exit_code=exit_code)
     except BaseException as exc:
+        interrupted = not isinstance(exc, Exception)
         metadata.update(status="error", error=str(exc))
         raise
     finally:
@@ -377,7 +562,21 @@ def main():
                     print(f"Не удалось сохранить оценку holdout: {exc}", file=sys.stderr)
                     exit_code = 1
             metadata["launcher_exit_code"] = exit_code
-            (destination / "run.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+            run_path = destination / "run.json"
+            run_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+            trace = destination / "trace.jsonl"
+            if interrupted or not trace.is_file() or trace.stat().st_size == 0:
+                metadata["audit_status"] = "skipped"
+            else:
+                print(f"Аудит запуска {run_id}", flush=True)
+                try:
+                    metadata["audit_status"] = audit_run(destination, name, args, resources, exported=exported)
+                except Exception as exc:
+                    metadata.update(audit_status="failed", audit_error=str(exc))
+                    print(f"Не удалось завершить аудит для {run_id}: {exc}", file=sys.stderr)
+            pending = run_path.with_suffix(".json.tmp")
+            pending.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+            pending.replace(run_path)
             try:
                 subprocess.run(
                     [sys.executable, str(REPO / "scripts/run_tracking.py"), str(destination)],

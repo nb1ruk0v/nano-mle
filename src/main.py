@@ -20,6 +20,7 @@ def parse_args():
     task.add_argument("--prompt-file", type=Path, help="Файл с текством задачи")
     parser.add_argument("--trace-file", type=Path, help="Append requests, responses and command results as JSONL")
     parser.add_argument("--cycles", type=int, default=None, help="Сколько циклов выполнить (по умолчанию все из конфига)")
+    parser.add_argument("--evaluate", action="store_true", help="Run only the Evaluation Agent")
     return parser.parse_args()
 
 
@@ -31,6 +32,8 @@ def build_agent(cfg: dict, trace_name: str, client: OpenAI, trace: TraceWriter |
         max_tokens=cfg["max_tokens"],
         reasoning_effort=cfg["reasoning_effort"],
         trace=t,
+        provider=cfg.get("provider"),
+        max_empty_response_retry_delay_seconds=cfg.get("max_empty_response_retry_delay_seconds"),
     )
     return Agent(chat=chat, role_prompt=cfg["role_prompt"], max_steps=cfg["max_steps"], trace=t)
 
@@ -73,9 +76,17 @@ def main() -> None:
     if not prompt.strip():
         raise SystemExit("Текст задачи не должен быть пустым")
 
-    cycles = resolve_cycles(config, args.cycles)
-
     trace = TraceWriter(args.trace_file) if args.trace_file else None
+    if args.evaluate:
+        if args.cycles is not None:
+            raise SystemExit("--cycles несовместим с --evaluate")
+        evaluation = config["evaluation"]
+        role_prompt = (config_path.parent / evaluation["role_prompt_file"]).read_text(encoding="utf-8")
+        client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL"))
+        run_stage("evaluation", {**evaluation, "role_prompt": role_prompt}, prompt, client, trace)
+        return
+
+    cycles = resolve_cycles(config, args.cycles)
     if trace:
         stages = [
             {name: {key: cycle[name][key] for key in ("model", "max_steps")} for name in ("planner", "executor")}
